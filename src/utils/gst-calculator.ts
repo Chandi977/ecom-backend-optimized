@@ -61,7 +61,7 @@ export const calculateOrderGST = async (
 ): Promise<IProductGstResult> => {
   const productIds = [...new Set(items.map((item) => item.product))];
   const products = await Product.find({ _id: { $in: productIds } })
-    .select('gst hsn_code category sub_category')
+    .select('gst hsn_code category sub_category priceList')
     .populate({ path: 'category', select: 'gst hsn_code' })
     .populate({ path: 'sub_category', select: 'gst hsn_code' })
     .lean()
@@ -69,9 +69,11 @@ export const calculateOrderGST = async (
 
   const gstMap = new Map<string, number | undefined>();
   const hsnMap = new Map<string, string | undefined>();
+  const productMap = new Map<string, Record<string, unknown>>();
   products.forEach((p: Record<string, unknown>) => {
     gstMap.set(String(p._id), resolveProductGstRate(p));
     hsnMap.set(String(p._id), resolveProductHsnCode(p));
+    productMap.set(String(p._id), p);
   });
 
   const itemsWithGst: IOrderItem[] = [];
@@ -79,18 +81,32 @@ export const calculateOrderGST = async (
   let taxableAmount = 0;
 
   for (const item of items) {
+    const product = productMap.get(item.product);
+    if (!product) throw new Error(`Product not found: ${item.product}`);
+    const tiers = Array.isArray(product.priceList) ? product.priceList as Array<Record<string, unknown>> : [];
+    const tier = tiers.find((row) => Number(row.number) === Number(item.packSize));
+    const authoritativePrice = tier ? Number(tier.price) : Number(item.price);
+    if (!Number.isFinite(authoritativePrice) || authoritativePrice < 0) {
+      throw new Error(`Invalid price for product ${item.product}`);
+    }
+    if (!Number.isInteger(Number(item.quantity)) || Number(item.quantity) < 1) {
+      throw new Error(`Invalid quantity for product ${item.product}`);
+    }
+    if (tier && Number(item.quantity) > (Number(tier.stock_quantity) || 0)) {
+      throw new Error(`Quantity exceeds stock for product ${item.product}`);
+    }
     const gstRate = gstMap.get(item.product);
     if (gstRate === undefined) {
       throw new MissingGstError(item.product);
     }
     const hsnCode = hsnMap.get(item.product);
-    const lineTotal = item.price * item.quantity;
+    const lineTotal = authoritativePrice * item.quantity;
     const gstAmount = roundTo((lineTotal * gstRate) / 100, ROUND_PRECISION);
 
     itemsWithGst.push({
       product: item.product,
       quantity: item.quantity,
-      price: item.price,
+      price: authoritativePrice,
       packSize: item.packSize,
       gst: gstRate,
       gstAmount,

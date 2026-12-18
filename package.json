@@ -26,6 +26,7 @@
     "migrate:product-category-link": "node dist/scripts/migrate-product-category-link.js",
     "seed:admin-roles": "ts-node --transpile-only src/scripts/seed-admin-roles.ts",
     "seed:reviews": "ts-node --transpile-only src/scripts/seed-reviews.ts",
+    "seed:combo-packs": "ts-node --transpile-only src/scripts/seed-combo-packs.ts",
     "setup:category-sections": "ts-node --transpile-only src/scripts/setup-category-sections.ts",
     "export:positive-stock-pdf": "node dist/scripts/exportPositiveStockPdf.js",
     "swagger:check": "node dist/scripts/checkSwaggerCoverage.js",

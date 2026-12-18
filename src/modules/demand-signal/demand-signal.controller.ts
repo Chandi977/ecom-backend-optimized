@@ -1,4 +1,5 @@
 import { Response } from 'express';
+import Product from '../product/product.model';
 import { SearchQueryLog, ProductViewLog } from './demand-signal.model';
 import { commonResponse } from '../../utils/response';
 import { IAuthRequest } from '../../types';
@@ -57,6 +58,65 @@ export const trackProductView = async (req: IAuthRequest, res: Response): Promis
   } catch (error) {
     logger.warn('trackProductView error', { error: error instanceof Error ? error.message : 'Unknown' });
     res.status(200).json(commonResponse('ok', true));
+  }
+};
+
+// GET /demand/top-products — public storefront view. Resolves the most-searched terms
+// to real product IDs so the homepage can feature what shoppers actually look for.
+export const getTopSearchedProducts = async (req: IAuthRequest, res: Response): Promise<void> => {
+  try {
+    const limit = Math.min(Math.max(parseInt(String(req.query.limit ?? '8'), 10) || 8, 1), 16);
+    const match = windowFilter(req);
+
+    const searches = await SearchQueryLog.aggregate([
+      { $match: match },
+      { $group: { _id: '$query', searches: { $sum: 1 } } },
+      { $sort: { searches: -1 } },
+      { $limit: 25 },
+    ]) as Array<{ _id: string; searches: number }>;
+
+    // Drop test/bot noise: very short strings and anything with markup or punctuation.
+    const clean = searches.filter(
+      (row) => typeof row._id === 'string' && row._id.trim().length >= 2 && /^[\w\s\-.&]+$/.test(row._id.trim())
+    );
+
+    if (!clean.length) {
+      res.status(200).json(commonResponse('No search signals yet', true, { productIds: [], topSearches: [] }));
+      return;
+    }
+
+    const scores = new Map<string, number>();
+    await Promise.all(clean.map(async (row) => {
+      const safe = row._id.trim().replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+      const matches = await Product.find({
+        $or: [
+          { name: { $regex: safe, $options: 'i' } },
+          { product_id: row._id.trim() },
+          { slug: { $regex: safe, $options: 'i' } },
+          { model: { $regex: safe, $options: 'i' } },
+        ],
+      }).select('_id').limit(6).lean();
+
+      matches.forEach((product, index) => {
+        const id = String(product._id);
+        // Earlier matches are more relevant; weight them above later ones.
+        scores.set(id, (scores.get(id) ?? 0) + row.searches / (index + 1));
+      });
+    }));
+
+    const productIds = [...scores.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([id]) => id);
+
+    res.status(200).json(commonResponse('Top searched products fetched', true, {
+      productIds,
+      topSearches: clean.slice(0, 10).map((row) => ({ query: row._id.trim(), searches: row.searches })),
+    }));
+  } catch (error) {
+    logger.warn('getTopSearchedProducts error', { error: error instanceof Error ? error.message : 'Unknown' });
+    // Never break the storefront for a merchandising signal.
+    res.status(200).json(commonResponse('Top searched products fetched', true, { productIds: [], topSearches: [] }));
   }
 };
 

@@ -33,7 +33,6 @@ const item = (product: string, price: number, quantity: number) => ({
   quantity,
   packSize: 1,
 });
-
 describe('calculateOrderGST — per-product GST priority (product wins)', () => {
   it('uses the product gst even when sub_category and category also have rates', async () => {
     mockProduct.find.mockReturnValue(

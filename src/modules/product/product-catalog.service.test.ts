@@ -94,6 +94,21 @@ describe('flattenProductCatalog dynamic attributes (ProductSpecification sidecar
   });
 });
 
+describe('flattenProductCatalog live inventory', () => {
+  it('uses sellable tier stock instead of a stale inventory sidecar total', () => {
+    const out = flattenProductCatalog({
+      _id: 'pack1',
+      priceList: [{ number: 1, stock_quantity: 7 }],
+      inventory: { product: 'pack1', availableStock: 20, minimumStock: 2 },
+    })!;
+
+    expect(out.inventory).toEqual(expect.objectContaining({
+      availableStock: 7,
+      minimumStock: 2,
+    }));
+  });
+});
+
 // The admin Excel grid persists a per-product `reviewed_on` audit date. It must
 // survive the update write path (buildLegacyProductPayload -> $set) and be
 // returned by flatten so the grid re-reads what it saved.

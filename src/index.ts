@@ -160,7 +160,11 @@ const startServer = async (): Promise<void> => {
     // Swagger UI before helmet
     setupSwagger(app);
 
-    app.use(helmet());
+    app.use(
+      helmet({
+        crossOriginResourcePolicy: { policy: "cross-origin" },
+      }),
+    );
     app.use(compression());
 
     const allowedOrigins = [
@@ -230,7 +234,7 @@ const startServer = async (): Promise<void> => {
       windowMs: rateLimitWindowMs,
       max: rateLimitMax,
       keyGenerator: buildRateLimitKey,
-      skip: (req) => req.method === "OPTIONS",
+      skip: (req) => req.method === "OPTIONS" || req.path.endsWith("/getImage"),
       handler: (_req: Request, res: Response) => {
         const retryAfter = Number(res.getHeader("Retry-After")) || null;
         res

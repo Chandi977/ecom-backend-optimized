@@ -13,7 +13,7 @@ import { IAuthRequest } from '../../types';
 import { logger } from '../../utils/logger';
 import { addJob, emailQueue, orderQueue } from '../../queue';
 import { resolvePaymentStatus, deriveOrderStatus } from '../../services/order.service';
-import { IStockItem, toStockItems } from '../../services/stock.service';
+import { restoreStockForOrder } from '../../services/stock.service';
 import { withLock } from '../../utils/concurrency/lock';
 import {
   notifyOrderPaymentFailed,
@@ -126,8 +126,10 @@ export const createOrder = async (req: IAuthRequest, res: Response): Promise<voi
     }
     const finalTotal = Number.isFinite(clientTotal) && clientTotal < serverTotal - 2 ? clientTotal : serverTotal;
 
+    const orderItems = gstResult.itemsWithGst;
+
     const orderPayload: Record<string, unknown> = {
-      items: gstResult.itemsWithGst,
+      items: orderItems,
       name: sanitizeString(name),
       phone: sanitizeString(phone || mobile),
       email: sanitizeString(email).toLowerCase(),
@@ -572,15 +574,6 @@ export const cancelUnpaidOrder = async (req: IAuthRequest, res: Response): Promi
   } catch (error) { res.status(500).json(commonResponse('Error', false)); }
 };
 
-const stockRollback = async (stockItems: IStockItem[]): Promise<void> => {
-  for (const stockItem of stockItems) {
-    await Product.updateOne(
-      { _id: stockItem.productId, 'priceList.number': stockItem.packSize },
-      { $inc: { 'priceList.$.stock_quantity': stockItem.quantity } }
-    );
-  }
-};
-
 export const cleanupAbandonedOrders = async (): Promise<{ cleaned: number; message: string }> => {
   try {
     const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
@@ -593,8 +586,7 @@ export const cleanupAbandonedOrders = async (): Promise<{ cleaned: number; messa
     let cleanedCount = 0;
     for (const order of abandonedOrders) {
       if (order.stockReduced) {
-        const stockItems = toStockItems(order.items as unknown as Array<Record<string, unknown>>);
-        await stockRollback(stockItems);
+        await restoreStockForOrder(String(order._id));
       }
       await Order.findByIdAndUpdate(order._id, {
         status: 'Cancelled',

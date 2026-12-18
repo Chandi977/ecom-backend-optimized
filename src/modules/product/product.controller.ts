@@ -11,6 +11,7 @@ import { commonResponse } from '../../utils/response';
 import { normalizeMojibakeInObject } from '../../utils/text-encoding';
 import { processImages, attachSignedImagesToProducts, getSignedUrlForKey, uploadToS3, deleteFromS3 } from '../../utils/s3';
 import { sanitizeOverviewFields } from '../../utils/overview-fields';
+import { extractComboImageKeys } from '../../utils/combo-content';
 import { sanitizeFieldVisibility } from '../../utils/field-visibility';
 import { hasSeoContent, ISeoContent } from '../../utils/seo-content';
 
@@ -26,7 +27,6 @@ import {
   syncProductCatalogRefs,
   resolveCategoryLink,
 } from './product-catalog.service';
-
 const IMAGE_SIGN_OPTIONS: IImageSignOptions = { expiresIn: 3600 };
 // Keep list images on the original key until CDN derivative access is explicitly verified.
 const CARD_IMAGE_SIGN_OPTIONS: IImageSignOptions = IMAGE_SIGN_OPTIONS;
@@ -56,12 +56,14 @@ const buildSlugQuery = (value?: string): Record<string, unknown> | null => {
   return { $or: variants.map((v) => ({ slug: { $regex: new RegExp(`^${escapeRegex(v!)}\\s*$`, 'i') } })) };
 };
 
-const buildRangeFilter = (field: string, range?: { min?: number; max?: number }) => {
+const buildRangeFilter = (field: string, range?: { min?: number | null; max?: number | null }) => {
   if (!range) return null;
-  const min = Number(range.min);
-  const max = Number(range.max);
-  const hasMin = Number.isFinite(min);
-  const hasMax = Number.isFinite(max);
+  // Treat null/undefined bounds as "no filter" — do not convert null to 0,
+  // which would match only products with dimension exactly 0.
+  const min = range.min == null ? undefined : Number(range.min);
+  const max = range.max == null ? undefined : Number(range.max);
+  const hasMin = min !== undefined && Number.isFinite(min);
+  const hasMax = max !== undefined && Number.isFinite(max);
   if (!hasMin && !hasMax) return null;
   const numeric: Record<string, number> = {};
   if (hasMin) numeric.$gte = min;
@@ -223,7 +225,13 @@ const imageKeyOf = (img: unknown): string => {
 // S3 while a product still points at it.
 const isImageReferenced = async (key: string, excludeProductId?: string): Promise<boolean> => {
   if (!key) return false;
-  const query: Record<string, unknown> = { $or: [{ 'images.image': key }, { images: key }] };
+  const query: Record<string, unknown> = {
+    $or: [
+      { 'images.image': key },
+      { images: key },
+      { overview_fields: { $elemMatch: { key: /^combo-content-/, value: { $regex: escapeRegex(key) } } } },
+    ],
+  };
   if (excludeProductId && mongoose.Types.ObjectId.isValid(excludeProductId)) {
     query._id = { $ne: excludeProductId };
   }
@@ -303,13 +311,32 @@ export const createProduct = async (req: IAuthRequest, res: Response): Promise<v
     });
 
     const data = await product.save();
-    await syncProductCatalogRefs(data._id, {
-      ...body,
-      overview_fields: sanitizeOverviewFields(body.overview_fields, { includeValue: true }),
-    });
+    try {
+      await syncProductCatalogRefs(data._id, {
+        ...body,
+        overview_fields: sanitizeOverviewFields(body.overview_fields, { includeValue: true }),
+      });
+    } catch (error) {
+      // No MongoDB transaction is assumed (standalone deployments are supported).
+      try {
+        await Promise.all([
+          deleteProductCatalogRefs([data._id]),
+          Product.deleteOne({ _id: data._id }).exec(),
+        ]);
+      } catch (rollbackError) {
+        logger.error('Product create rollback failed', {
+          productId: String(data._id),
+          error: rollbackError instanceof Error ? rollbackError.message : 'Unknown',
+        });
+      }
+      throw error;
+    }
     const populated = await Product.findById(data._id).populate(PRODUCT_POPULATE_PATHS).exec();
-    res.status(201).json(commonResponse('Product created', true, flattenProductCatalog(populated || data) as Record<string, unknown>));
-  } catch (error) { res.status(500).json(commonResponse('Internal Server Error', false)); }
+    const flattened = flattenProductCatalog(populated || data) as Record<string, unknown>;
+    res.status(201).json(commonResponse('Product created', true, flattened));
+  } catch (error) {
+    res.status(500).json(commonResponse('Internal Server Error', false));
+  }
 };
 
 export const getProductById = async (req: IAuthRequest, res: Response): Promise<void> => {
@@ -319,11 +346,13 @@ export const getProductById = async (req: IAuthRequest, res: Response): Promise<
     // Admin edit source: return the product's OWN values (no category inheritance
     // backfill) so blank fields stay blank (= "inherit from category") and saving
     // never re-persists an inherited value as a per-product override.
-    const productData = flattenProductCatalog(data, { inherit: false }) as Record<string, unknown>;
-    productData.images = await processImages(productData.images as any[], IMAGE_SIGN_OPTIONS);
-    productData.category_overview_fields = await getCategoryOverviewFields(getCategoryIdFromProduct(productData.category));
-    res.status(200).json(commonResponse('Product found', true, productData));
-  } catch (error) { res.status(500).json(commonResponse('Internal server error', false)); }
+    const flattened = flattenProductCatalog(data, { inherit: false }) as Record<string, unknown>;
+    flattened.images = await processImages(flattened.images as any[], IMAGE_SIGN_OPTIONS);
+    flattened.category_overview_fields = await getCategoryOverviewFields(getCategoryIdFromProduct(flattened.category));
+    res.status(200).json(commonResponse('Product found', true, flattened));
+  } catch (error) {
+    res.status(500).json(commonResponse('Internal server error', false));
+  }
 };
 
 export const getProduct = async (req: IAuthRequest, res: Response): Promise<void> => {
@@ -332,12 +361,14 @@ export const getProduct = async (req: IAuthRequest, res: Response): Promise<void
     if (!slugQuery) { res.status(404).json(commonResponse('Product not found', false)); return; }
     const data = await Product.findOne(slugQuery).populate(PRODUCT_POPULATE_PATHS).exec();
     if (!data) { res.status(404).json(commonResponse('Product not found', false)); return; }
-    const productData = flattenProductCatalog(data) as Record<string, unknown>;
-    productData.images = await processImages(productData.images as any[], IMAGE_SIGN_OPTIONS);
-    productData.category_overview_fields = await getCategoryOverviewFields(getCategoryIdFromProduct(productData.category));
-    productData.sub_category_seo_content = await resolveSubCategorySeoContent(productData);
-    res.status(200).json(commonResponse('Product found', true, productData));
-  } catch (error) { res.status(500).json(commonResponse('Internal server error', false)); }
+    const flattened = flattenProductCatalog(data) as Record<string, unknown>;
+    flattened.images = await processImages(flattened.images as any[], IMAGE_SIGN_OPTIONS);
+    flattened.category_overview_fields = await getCategoryOverviewFields(getCategoryIdFromProduct(flattened.category));
+    flattened.sub_category_seo_content = await resolveSubCategorySeoContent(flattened);
+    res.status(200).json(commonResponse('Product found', true, flattened));
+  } catch (error) {
+    res.status(500).json(commonResponse('Internal server error', false));
+  }
 };
 
 export const getProducts = async (req: IAuthRequest, res: Response): Promise<void> => {
@@ -360,8 +391,11 @@ export const getProducts = async (req: IAuthRequest, res: Response): Promise<voi
 export const updateProduct = async (req: IAuthRequest, res: Response): Promise<void> => {
   try {
     const body = req.body;
-    const existing = await Product.findById(body.id).exec();
+    // Sidecars are populated so the publish guard sees the resolved price/stock
+    // even when the client sends no pricing object with this update.
+    const existing = await Product.findById(body.id).populate('pricing inventory').exec();
     if (!existing) { res.status(404).json(commonResponse('Product not found', false)); return; }
+    const oldComboImageKeys = extractComboImageKeys(existing.overview_fields);
 
     const update: Record<string, unknown> = buildLegacyProductPayload(body);
     if (body.slug || body.name) update.slug = normalizeSlugValue(body.slug ?? body.name);
@@ -376,38 +410,59 @@ export const updateProduct = async (req: IAuthRequest, res: Response): Promise<v
     if (body.buyItWith) update.buyItWith = normalizeObjectIdList(body.buyItWith);
     if (body.relatedProducts) update.relatedProducts = normalizeObjectIdList(body.relatedProducts);
 
-        if (body.priceList && Array.isArray(body.priceList) && (body.priceList[0] as any)?.stock_quantity !== undefined) {
-          const oldStock = (existing.priceList?.[0] as any)?.stock_quantity ?? 0;
-          const newStock = (body.priceList[0] as any).stock_quantity as number;
-          if ((oldStock as number) <= 0 && (newStock as number) > 0) {
-            await addJob(notificationQueue, 'send-back-in-stock', { productId: body.id });
+    let data: any = null;
+    let out: Record<string, unknown> | undefined;
+    let flattened: Record<string, unknown> | undefined;
+    try {
+      if (body.priceList && Array.isArray(body.priceList) && (body.priceList[0] as any)?.stock_quantity !== undefined) {
+        const oldStock = (existing.priceList?.[0] as any)?.stock_quantity ?? 0;
+        const newStock = (body.priceList[0] as any).stock_quantity as number;
+        if ((oldStock as number) <= 0 && (newStock as number) > 0) {
+          await addJob(notificationQueue, 'send-back-in-stock', { productId: body.id });
+        }
+      }
+
+      data = await Product.findOneAndUpdate({ _id: body.id }, { $set: update }, { new: true }).exec();
+      if (data) {
+        await syncProductCatalogRefs(data._id, {
+          ...body,
+          ...(body.overview_fields ? { overview_fields: sanitizeOverviewFields(body.overview_fields, { includeValue: true }) } : {}),
+        });
+
+        // Free S3 storage for images removed from this product on save. Only run
+        // when the client actually sent an images array (otherwise images were not
+        // being edited); never delete a key another product still references.
+        if (Array.isArray(body.images)) {
+          const oldKeys = (Array.isArray(existing.images) ? existing.images : []).map(imageKeyOf).filter(Boolean);
+          const newKeys = new Set((body.images as unknown[]).map(imageKeyOf).filter(Boolean));
+          const removed = oldKeys.filter((key) => !newKeys.has(key));
+          if (removed.length > 0) {
+            const orphaned = await filterUnreferencedKeys(removed, String(body.id));
+            if (orphaned.length > 0) await deleteFromS3(orphaned);
           }
         }
 
-    const data = await Product.findOneAndUpdate({ _id: body.id }, { $set: update }, { new: true }).exec();
-    if (data) {
-      await syncProductCatalogRefs(data._id, {
-        ...body,
-        ...(body.overview_fields ? { overview_fields: sanitizeOverviewFields(body.overview_fields, { includeValue: true }) } : {}),
-      });
-
-      // Free S3 storage for images removed from this product on save. Only run
-      // when the client actually sent an images array (otherwise images were not
-      // being edited); never delete a key another product still references.
-      if (Array.isArray(body.images)) {
-        const oldKeys = (Array.isArray(existing.images) ? existing.images : []).map(imageKeyOf).filter(Boolean);
-        const newKeys = new Set((body.images as unknown[]).map(imageKeyOf).filter(Boolean));
-        const removed = oldKeys.filter((key) => !newKeys.has(key));
-        if (removed.length > 0) {
-          const orphaned = await filterUnreferencedKeys(removed, String(body.id));
-          if (orphaned.length > 0) await deleteFromS3(orphaned);
+        // Combo constituent photos live in serialized overview rows. Clean up
+        // replaced/removed keys after both the Product and SEO sidecar have been
+        // updated, while preserving any key still referenced by another row or product.
+        if (Array.isArray(body.overview_fields)) {
+          const nextComboImageKeys = new Set(extractComboImageKeys(body.overview_fields));
+          const removedComboImageKeys = oldComboImageKeys.filter((key) => !nextComboImageKeys.has(key));
+          if (removedComboImageKeys.length > 0) {
+            const orphaned = await filterUnreferencedKeys(removedComboImageKeys, String(body.id));
+            if (orphaned.length > 0) await deleteFromS3(orphaned);
+          }
         }
       }
+      const populated = data ? await Product.findById(data._id).populate(PRODUCT_POPULATE_PATHS).exec() : null;
+      flattened = populated ? flattenProductCatalog(populated) as Record<string, unknown> : undefined;
+    } catch (error) {
+      throw error;
     }
-    const populated = data ? await Product.findById(data._id).populate(PRODUCT_POPULATE_PATHS).exec() : null;
-    const out = populated ? flattenProductCatalog(populated) as Record<string, unknown> : undefined;
-    res.status(data ? 200 : 400).json(commonResponse(data ? 'Product updated' : 'Not updated', !!data, out));
-  } catch (error) { res.status(500).json(commonResponse('Internal server error', false)); }
+    res.status(data ? 200 : 400).json(commonResponse(data ? 'Product updated' : 'Not updated', !!data, flattened || undefined));
+  } catch (error) {
+    res.status(500).json(commonResponse('Internal server error', false));
+  }
 };
 
 export const addRelatedProducts = async (req: IAuthRequest, res: Response): Promise<void> => {
@@ -440,11 +495,14 @@ export const deleteProduct = async (req: IAuthRequest, res: Response): Promise<v
   try {
     const ids = Array.isArray(req.body.id) ? req.body.id : [req.body.id];
     // Capture image keys before the products are gone so we can free their S3 storage.
-    const doomed = await Product.find({ _id: { $in: ids } }).select('images').lean().exec();
+    const doomed = await Product.find({ _id: { $in: ids } }).select('images overview_fields').lean().exec();
     const data = await Product.deleteMany({ _id: { $in: ids } }).exec();
     if (data.deletedCount > 0) {
       await deleteProductCatalogRefs(ids);
-      const keys = doomed.flatMap((doc) => (Array.isArray(doc.images) ? doc.images : []).map(imageKeyOf)).filter(Boolean);
+      const keys = doomed.flatMap((doc) => [
+        ...(Array.isArray(doc.images) ? doc.images : []).map(imageKeyOf).filter(Boolean),
+        ...extractComboImageKeys(doc.overview_fields),
+      ]);
       if (keys.length > 0) {
         // These products are deleted; only remaining products can still reference a key.
         const orphaned = await filterUnreferencedKeys(keys);
@@ -452,7 +510,9 @@ export const deleteProduct = async (req: IAuthRequest, res: Response): Promise<v
       }
     }
     res.status(data.deletedCount > 0 ? 200 : 404).json(commonResponse(data.deletedCount > 0 ? 'Deleted' : 'Not found', data.deletedCount > 0, data));
-  } catch (error) { res.status(500).json(commonResponse('Error deleting', false)); }
+  } catch (error) {
+    res.status(500).json(commonResponse('Error deleting', false));
+  }
 };
 
 export const allProducts = async (req: IAuthRequest, res: Response): Promise<void> => {
@@ -527,7 +587,6 @@ export const searchProduct = async (req: IAuthRequest, res: Response): Promise<v
       const brandIds = brands.map(b => b._id);
       filter.brand = { $in: brandIds };
     }
-
     const { skip, limit } = getPagination(req);
     const includeMeta = parseBoolean(getRequestValue(req, 'includeMeta'));
     const query = Product.find(filter).skip(skip);
@@ -673,7 +732,6 @@ export const filterProducts = async (req: IAuthRequest, res: Response): Promise<
     if (brandFilter) Object.assign(filter, brandFilter);
     if (subCatFilter) Object.assign(filter, subCatFilter);
     if (q) filter.name = { $regex: q, $options: 'i' };
-
     const { skip, limit } = getPagination(req);
     const includeMeta = parseBoolean(getRequestValue(req, 'includeMeta'));
     const query = Product.find(filter).sort({ _id: 1 }).skip(skip);

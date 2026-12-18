@@ -1,5 +1,6 @@
 import Order from '../modules/order/order.model';
 import Product from '../modules/product/product.model';
+import Inventory from '../modules/product/inventory.model';
 import { logger } from '../utils/logger';
 import { withLock } from '../utils/concurrency/lock';
 
@@ -59,6 +60,20 @@ const incrementStock = async (items: IStockItem[], direction: 1 | -1): Promise<v
       }
 
       applied.push(item);
+
+      // Inventory.availableStock is a read-optimized mirror. Recalculate it
+      // from all live tiers after every adjustment so it cannot drift.
+      const product = await Product.findById(item.productId).select('priceList.stock_quantity').lean().exec();
+      if (!product) throw new Error(`Product disappeared while updating stock: ${item.productId}`);
+      const availableStock = (product.priceList || []).reduce(
+        (sum, tier) => sum + Math.max(0, Number(tier.stock_quantity) || 0),
+        0,
+      );
+      await Inventory.findOneAndUpdate(
+        { product: item.productId },
+        { $set: { availableStock } },
+        { upsert: true, setDefaultsOnInsert: true },
+      ).exec();
     }
   } catch (error) {
     if (direction === -1 && applied.length > 0) {

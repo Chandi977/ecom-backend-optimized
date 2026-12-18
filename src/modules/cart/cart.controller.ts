@@ -45,6 +45,40 @@ const cartProductId = (item: CartProductRecord): string => {
 
 const isValidProductId = (id: string): boolean => Boolean(id && (mongoose.Types.ObjectId as any).isValid(id));
 
+const buildAuthoritativeCartLine = async (input: CartProductRecord): Promise<CartProductRecord> => {
+  const productId = String(input?.product || '');
+  if (!isValidProductId(productId)) throw new Error('PRODUCT_NOT_FOUND');
+
+  const catalogProduct = await Product.findById(productId)
+    .select('priceList brand category')
+    .lean()
+    .exec();
+  if (!catalogProduct) throw new Error('PRODUCT_NOT_FOUND');
+
+  const packSize = Number(input?.packSize);
+  const quantity = Number(input?.quantity);
+  const tier = catalogProduct.priceList?.find((row) => Number(row.number) === packSize);
+  if (!tier) throw new Error('PRICE_TIER_NOT_FOUND');
+  if (!Number.isInteger(quantity) || quantity < 1) throw new Error('INVALID_QUANTITY');
+  const stock = Number(tier.stock_quantity) || 0;
+  if (quantity > stock) throw new Error('INSUFFICIENT_STOCK');
+
+  const price = Number(tier.price);
+  if (!Number.isFinite(price) || price < 0) throw new Error('PRICE_TIER_NOT_FOUND');
+  const selectedPackWeight = Number(tier.pack_weight) || 0;
+  return {
+    product: productId,
+    quantity,
+    price,
+    packSize,
+    stock,
+    brand: catalogProduct.brand,
+    category: catalogProduct.category,
+    selectedPackWeight,
+    totalPackWeight: selectedPackWeight * quantity,
+  };
+};
+
 const cartProductsUpdate = (products: CartProductRecord[]) => {
   const { total_amount, totalPackWeight } = products.reduce(
     (acc: { total_amount: number; totalPackWeight: number }, curr: any) => ({
@@ -115,15 +149,11 @@ export const calculateCart = async (req: IAuthRequest, res: Response): Promise<v
 };
 
 export const AddtoCart = async (req: IAuthRequest, res: Response): Promise<void> => {
-  const { product } = req.body;
+  const { product: requestedProduct } = req.body;
   const user = req.user!;
 
   try {
-    const productId = String(product?.product || '');
-    if (!isValidProductId(productId) || !(await Product.exists({ _id: productId }))) {
-      res.status(404).json(commonResponse('Product not found', false));
-      return;
-    }
+    const product = await buildAuthoritativeCartLine(requestedProduct);
 
     await withLock(cartLockKey(user), async () => {
     const cart = await Cart.findOne({ user }).exec();
@@ -162,7 +192,10 @@ export const AddtoCart = async (req: IAuthRequest, res: Response): Promise<void>
         const newQty = Number(existing.quantity) + Number(product.quantity);
         if (newQty > Number(product.stock)) { res.status(400).json(commonResponse('Quantity exceeds stock', false)); return; }
         existing.quantity = newQty;
-        existing.totalPackWeight = (Number(existing.totalPackWeight) || 0) + (Number(product.totalPackWeight) || 0);
+        existing.price = product.price;
+        existing.stock = product.stock;
+        existing.selectedPackWeight = product.selectedPackWeight;
+        existing.totalPackWeight = Number(product.selectedPackWeight) * newQty;
 
         const total_amount = products.reduce((acc, curr) => acc + Number(curr.price) * Number(curr.quantity), 0);
         const totalPackWeight = products.reduce((acc, curr) => acc + (Number(curr.totalPackWeight) || 0), 0);
@@ -181,6 +214,11 @@ export const AddtoCart = async (req: IAuthRequest, res: Response): Promise<void>
     }
     });
   } catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    if (code === 'PRODUCT_NOT_FOUND') { res.status(404).json(commonResponse('Product not found', false)); return; }
+    if (code === 'PRICE_TIER_NOT_FOUND') { res.status(400).json(commonResponse('Selected price tier is unavailable', false)); return; }
+    if (code === 'INVALID_QUANTITY') { res.status(400).json(commonResponse('Quantity must be a positive whole number', false)); return; }
+    if (code === 'INSUFFICIENT_STOCK') { res.status(400).json(commonResponse('Quantity exceeds stock', false)); return; }
     res.status(500).json(commonResponse('Something went wrong', false));
   }
 };
@@ -222,10 +260,15 @@ export const alterQuantity = async (req: IAuthRequest, res: Response): Promise<v
       return;
     }
 
-    const stockQty = selectedPrice?.priceList?.find((p) => String(p.number) === String(products[idx].packSize))?.stock_quantity;
+    const tier = selectedPrice.priceList?.find((p) => String(p.number) === String(products[idx].packSize));
+    const stockQty = tier?.stock_quantity;
     if (stockQty !== undefined && nextQty > stockQty) { res.status(400).json(commonResponse('Quantity exceeds stock', false)); return; }
 
     products[idx].quantity = nextQty;
+    products[idx].price = Number(tier?.price) || 0;
+    products[idx].stock = Number(stockQty) || 0;
+    products[idx].selectedPackWeight = Number(tier?.pack_weight) || 0;
+    products[idx].totalPackWeight = (Number(tier?.pack_weight) || 0) * nextQty;
     const { total_amount, totalPackWeight } = products.reduce(
       (acc: { total_amount: number; totalPackWeight: number }, item: any) => ({ total_amount: acc.total_amount + Number(item.price) * Number(item.quantity), totalPackWeight: acc.totalPackWeight + (Number(item.totalPackWeight) || 0) }),
       { total_amount: 0, totalPackWeight: 0 }

@@ -1,6 +1,13 @@
 import { buildImageUploadKey } from './image-upload-key';
 
 describe('email image storage keys', () => {
+  it('creates immutable keys for combo constituent images', () => {
+    const first = buildImageUploadKey('photo.png', 'combo-content', 'image/png');
+    const second = buildImageUploadKey('photo.png', 'combo-content', 'image/png');
+    expect(first).toMatch(/^combo-content\/[a-f0-9-]+\.png$/);
+    expect(second).not.toBe(first);
+  });
+
   it('uses different keys for repeated filenames, preventing overwrite and CDN cache collisions', () => {
     const first = buildImageUploadKey('image.png', 'marketing-email', 'image/png');
     const second = buildImageUploadKey('image.png', 'marketing-email', 'image/png');

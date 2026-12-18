@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { validateComboContentFields } from '../combo-content';
 
 // ─── Helpers ────────────────────────────────────────────────────────
 const mongoId = z.string().min(1, 'ID is required');
@@ -159,6 +160,16 @@ const overviewFieldSchema = z.object({
   visible: z.boolean().optional(),
 });
 
+const overviewFieldsSchema = z.array(overviewFieldSchema).superRefine((fields, ctx) => {
+  validateComboContentFields(fields).forEach((error) => {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: [error.index, error.field],
+      message: error.message,
+    });
+  });
+});
+
 const productSpecificationInputSchema = z.object({
   material: z.string().optional(),
   color: z.string().optional(),
@@ -215,7 +226,7 @@ const mediaInputSchema = z.object({
 const seoInputSchema = z.object({
   meta_title: z.string().optional(),
   meta_description: z.string().optional(),
-  overview_fields: z.array(overviewFieldSchema).optional(),
+  overview_fields: overviewFieldsSchema.optional(),
   canonical: z.string().optional(),
   schema_markup: z.unknown().optional(),
   keywords: z.array(z.string()).optional(),
@@ -268,7 +279,7 @@ export const createProductSchema = z.object({
   meta_description: z.string().optional(),
   slug: z.string().optional(),
   images: z.array(z.union([z.string(), z.object({ image: z.string().optional() })])).optional(),
-  overview_fields: z.array(overviewFieldSchema).optional(),
+  overview_fields: overviewFieldsSchema.optional(),
   attributes: z.record(z.string(), z.unknown()).optional(),
   field_visibility: z.record(z.string(), z.unknown()).optional(),
   specification: productSpecificationInputSchema.optional(),
@@ -328,7 +339,7 @@ export const updateProductSchema = z.object({
   meta_description: z.string().optional(),
   slug: z.string().optional(),
   images: z.array(z.union([z.string(), z.object({ image: z.string().optional() })])).optional(),
-  overview_fields: z.array(overviewFieldSchema).optional(),
+  overview_fields: overviewFieldsSchema.optional(),
   attributes: z.record(z.string(), z.unknown()).optional(),
   field_visibility: z.record(z.string(), z.unknown()).optional(),
   specification: productSpecificationInputSchema.optional(),

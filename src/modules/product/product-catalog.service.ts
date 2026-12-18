@@ -280,6 +280,15 @@ export const flattenProductCatalog = (
     assignIfEmpty(plain, 'stock_quantity', pricing.stockQuantity);
   }
 
+  // Product.priceList is the checkout stock source of truth. Keep the populated
+  // inventory view aligned at read time so a stale sidecar can never make the
+  // admin or storefront show stock that was already sold.
+  const inventory = stripSidecarProductRef(plain.inventory);
+  const liveAvailableStock = sumStockQuantity(plain.priceList);
+  if (inventory && liveAvailableStock !== undefined) {
+    plain.inventory = { ...inventory, availableStock: liveAvailableStock };
+  }
+
   const media = stripSidecarProductRef(plain.media);
   if (media) {
     const gallery = Array.isArray(media.gallery) ? media.gallery : [];
